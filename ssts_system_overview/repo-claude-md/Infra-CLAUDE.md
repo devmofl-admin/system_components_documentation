@@ -3,17 +3,20 @@
 ## Purpose
 Core infrastructure 관리를 위한 Shell scripts 및 IaC (Infrastructure as Code) 파일. Harbor, Jenkins, Traefik, Redis, etcd 등 기반 서비스 배포 및 관리.
 
-## Tech Stack
-- **IaC**: Docker Compose, Shell scripts, systemd
-- **Version Control**: Git
+## Tech Stack (코드 확인)
+- **IaC**: Docker Compose, Shell scripts
+- **Version Control**: Git (+ .claude/ 디렉토리 포함)
 - **Services Managed**:
-  - Harbor (Docker image registry)
-  - Jenkins (CI/CD orchestration)
-  - Traefik (Reverse proxy, load balancing)
-  - Redis (In-memory data store)
-  - etcd (Distributed configuration)
-  - PostgreSQL (Metadata DB)
-  - Prometheus (Monitoring)
+  - Traefik v2.10 (HTTP→HTTPS, Let's Encrypt, rate-limit 100req/s)
+  - Harbor v2.12.0 (8 components, Trivy scanning, harbor.mofl.ai:49543)
+  - Jenkins (DinD, port 49330)
+  - Redis 7.2.5 (ACL auth, port 6379)
+  - etcd 3.5 (3-node: djds3/ds12/ec2-web, mTLS, ports 52379/52380)
+  - Citus/PostgreSQL (Primary coordinator + workers, Patroni HA)
+  - PostgREST (API layer)
+  - MongoDB 5.0.9 (multi-shard, port 44011)
+  - VPN (IPsec + Keepalived failover)
+  - Old/New Airflow directories
 
 ## Deployment Location
 - **Primary Host**: djds1
@@ -456,9 +459,23 @@ docker compose logs traefik
 - **Traefik Config**: `traefik/docker-compose.yml`, `traefik/rules/`
 - **Makefile**: Root `Makefile` (간단한 커맨드)
 
+## Server IPs (코드 확인)
+- **djds3**: 1.209.16.18 (etcd node)
+- **ds12**: 183.107.238.29 (etcd node)
+- **ec2-web**: 54.180.74.46 (etcd node, AWS ap-northeast-2)
+
+## Service URLs (코드 확인: README)
+- jenkins.mofl.ai, harbor.mofl.ai:49543, grafana.mofl.ai, prometheus.mofl.ai, airflow.mofl.ai
+
+## Network (코드 확인)
+- Docker "proxy" network bridges all services
+- VPN: IPsec AES256-SHA256-MODP2048, DPD keepalive 10s/30s
+- Traefik middleware: HSTS 1년, rate-limit 100/50 burst, Frame Deny, XSS filter
+
 ## Notes
 - 모든 데이터 디렉토리는 .gitignored (중요!)
 - Docker volume 정기 백업 필수
-- TLS certificate 자동 갱신 (Let's Encrypt)
-- 여러 호스트에 배포할 경우 Docker Swarm 또는 Kubernetes 고려
+- TLS certificate 자동 갱신 (Let's Encrypt via Traefik)
+- Harbor SSL 인증서: `/home/monitoring/harbor/cert/`
+- etcd mTLS 인증서: `/home/monitoring/etcd/cert/`
 - 환경파일 (.env)은 절대 git에 commit 금지

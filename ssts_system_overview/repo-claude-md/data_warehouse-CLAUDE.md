@@ -6,7 +6,7 @@ dbt project for Citus (distributed PostgreSQL). SSTS 비즈니스 로직을 SQL�
 ## Tech Stack
 - **Tool**: dbt (data build tool)
 - **Database**: Citus (PostgreSQL distributed)
-- **Project Name**: ssts
+- **Project Name**: ssts (dbt_project.yml 내 name: 'ssts') ※ delivery 브랜치에서는 'client'로 sanitize됨
 - **Language**: SQL + Python macros
 - **Package Manager**: Rye (pyproject.toml)
 - **Testing**: dbt test
@@ -48,10 +48,8 @@ dbt project for Citus (distributed PostgreSQL). SSTS 비즈니스 로직을 SQL�
 │   ├── product_filter.sql        # Product filtering logic
 │   ├── generate_post_hooks.sql   # Citus distribution setup
 │   └── ...
-├── seeds/
-│   ├── shop_location.csv
-│   ├── warehouse_seed.csv
-│   └── ...
+├── delivery/                        # 외부 SI/SM 전달용 복사본
+│   └── (sanitized delivery version)
 ├── tests/                       # dbt tests (YAML)
 │   ├── staging/
 │   ├── intermediate/
@@ -81,8 +79,13 @@ dbt project for Citus (distributed PostgreSQL). SSTS 비즈니스 로직을 SQL�
 ### marts/
 **목적**: 최종 사용 테이블 (대시보드, 리포팅)
 - Facts (fct_*): 시계열 데이터
+  - `fct_daily_sales`, `fct_performance_kpis`
+  - `fct_warehouse_inventory` (미문서화 - 창고 재고)
+  - `fct_target_shop_product` (미문서화 - 매장별 제품 목표)
+  - `fct_loss` (미문서화 - 손실 분석)
 - Dimensions (dim_*): 마스터 데이터
 - `predbox_export`: predbox 서비스용 데이터
+- **simulation 모델**: dbt_project.yml에서 `+enabled: false` (비활성화 상태)
 
 ## Model Selection (selectors.yml)
 
@@ -187,6 +190,8 @@ ssts:
       schema: <schema>
       threads: 4
 EOF
+# NOTE: profile name은 dbt_project.yml의 'profile' 값과 일치해야 함 (ssts).
+# .env.example 파일 참고: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 ```
 
 ### Development
@@ -275,15 +280,15 @@ models:
 
 ## Seeds (Static Data)
 
-### What are Seeds
-CSV 파일로부터 데이터베이스에 로드:
-```bash
-dbt seed
-```
+seeds/ 디렉토리 존재 확인됨 (main 브랜치, 10개 CSV 파일):
+- `mofl_product_color.csv` - 제품 컬러 매핑
+- `shop_location.csv`, `shop_location_ca.csv` - 매장 위치 정보
+- `shop_name_en.csv`, `shop_name_en_ca.csv` - 매장 영문명
+- `user_name.csv` - 사용자명 매핑
+- `warehouse_name_en.csv`, `warehouse_name_en_ca.csv` - 창고 영문명
+- `warehouse_seed.csv`, `warehouse_seed_ca.csv` - 창고 기본 데이터
 
-### Seed Files
-- `seeds/shop_location.csv`: Shop 마스터 데이터
-- `seeds/warehouse_seed.csv`: Warehouse 마스터 데이터
+> **NOTE**: delivery 브랜치에서는 seeds/ 디렉토리가 삭제되어 있음 (외부 전달 시 제거). `_ca` suffix 파일은 Canada 관련 데이터로 추정.
 
 ## Monitoring & Debugging
 
@@ -361,8 +366,9 @@ dbt test --select stg_order  # 특정 모델만
 - **Models**: `models/` (staging → intermediate → marts)
 - **Macros**: `macros/` (custom SQL functions)
 - **Tests**: `tests/` (data quality)
-- **Seeds**: `seeds/` (static data)
-- **Selectors**: `selectors.yml`
+- **Selectors**: `selectors.yml` (predbox_export, order_stats, daily 등)
+- **Delivery**: `delivery/` (외부 전달용 sanitized 복사본)
+- **Pipeline Script**: `daily_prediction_pipeline.sh`
 - **Debug**: `debug/app.py` (Streamlit)
 
 ## Notes

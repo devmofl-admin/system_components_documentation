@@ -15,8 +15,11 @@ Jenkins Groovy 스크립트로 CI/CD 파이프라인 구현. 코드 빌드, Dock
 ## Jenkins Setup
 
 ### Jenkins Server
-- **URL**: jenkins.mofl.ai
-- **Authentication**: [TODO: 확인 필요]
+- **URL**: https://jenkins.mofl.ai
+- **Harbor Registry**: harbor.mofl.ai:49543
+- **Harbor Projects**: web (dashboard+daemon), predbox, ai
+- **Harbor Credentials**: harbor_webMaintainer (web/daemon/predbox), harbor_aiMaintainer (AI)
+- **Shared Library**: `@Library('shared-lib') _` (notifyTeams.groovy 등)
 
 ## Pipeline Architecture
 
@@ -297,16 +300,81 @@ jenkins-cli cancel-build <job-name> <build-number>
 - `feature/*`: Feature branches (no auto-trigger)
 - `hotfix/*`: Critical fixes (direct to main)
 
+## Groovy Scripts (코드 확인: 26개 파일)
+
+### Web Dashboard (6 files)
+- `web/web_main_harbor_ssts_deploy.groovy` (322행) — Prod 탑텐 → ec2, ai4 (port 443), test → ds0
+- `web/web_main_harbor_ssts_man_deploy.groovy` (321행) — Prod 남성복
+- `web/web_dev_harbor_ssts_deploy.groovy` (190행) — Dev 탑텐 (동적 branch)
+- `web/web_dev_harbor_ssts_man_deploy.groovy` (192행) — Dev 남성복
+- `web/web_feature_harbor_deploy.groovy` (193행) — Feature → djds0:49388
+- `web/web_feature_test_deploy.groovy` (263행) — Feature 테스트 CI
+
+### Daemon Worker (5 files)
+- `daemon/daemon_main_harbor_worker_deploy.groovy` (264행) — Prod → ds0(58401,58402), ds8(42203,42204), memory 10g/swap 12g
+- `daemon/daemon_dev_ssts_deploy.groovy` (166행) — Dev SSTS
+- `daemon/daemon_dev_ssts_man_deploy.groovy` (166행) — Dev SSTS_MAN
+- `daemon/daemon_feature_deploy.groovy` (177행) — Feature branch
+- `daemon/daemon_CD_ai_interface.groovy` (114행) — AI interface 사전 배포
+
+### Predbox (2 files)
+- `predbox/predbox_deploy.groovy` (300행) — main push → ds8(42333/42334), 테스트 자동화 포함
+- `predbox/predbox_test_deploy.groovy` (302행) — test push → ds8(42335/42336)
+
+### AI (1 file)
+- `ai/ai_CD_deploy.groovy` — ts_engine 배포 → ai7 (ports 22022-22024)
+
+### Airflow (1 file)
+- `airflow/airflow_CD.groovy` (96행) — config 배포 to 7 MongoDB cluster nodes (ds0-ds6, ds8)
+
+### Monitoring (3 files, 대부분 미완)
+- `monitoring/deployment.groovy`, `djds1_code_deploy.groovy`, `test_ansible.groovy`
+
+### Shared (1 file)
+- `vars/notifyTeams.groovy` (57행) — Teams Adaptive Card 알림
+
+### Legacy (5 files)
+- `legacy/` — 이전 버전 파이프라인 (web_CD_ssts, deamon_CD_ssts 등)
+
+## Deploy Targets (코드 확인)
+
+| Host | Account | Role | Ports |
+|------|---------|------|-------|
+| ec2 | user | Prod web | 443 |
+| ai4 | user | Prod web | 443 |
+| ds0 | user | Prod daemon worker | 58401, 58402 |
+| ds0 | ssts_dev | Test web | 443 |
+| ds8 | user | Dev worker, predbox | 42203, 42204, 42333-42336 |
+| djds0 | dev | Feature web | 49388 |
+| djds1 | monitoring | Monitoring SSH | - |
+| ai7 | monitoring | AI ts_engine | 43022-43024 |
+| ds0-ds6, ds8 | mongodb_cluster | Airflow config | - |
+
+## Docker Settings (코드 확인)
+- **Memory**: daemon worker 10GB (--max-old-space-size=8192)
+- **Swap**: 12GB
+- **Logging**: json-file, 80MB max, 5 file rotation
+- **Restart**: unless-stopped
+- **Image Tag**: `yyyyMMddHHmm` timestamp
+
+## Config Directories Referenced
+- `/etc/web_dashboard_config/`
+- `/etc/exsight_daemon_worker_config/`
+- `/etc/predbox_config/`
+- `/etc/exsight_data_config/`
+- `/etc/data_collection_py_config/`
+- `/etc/ai_*_interface/` (dev/prod)
+
 ## Key Files Reference
-- **Web Dev Deploy**: `web_dev_harbor_ssts_deploy.groovy`
-- **Web Prod Deploy**: `web_main_harbor_ssts_deploy`
+- **Web Dev Deploy**: `web/web_dev_harbor_ssts_deploy.groovy`
+- **Web Prod Deploy**: `web/web_main_harbor_ssts_deploy.groovy`
+- **Teams Notify**: `vars/notifyTeams.groovy`
 - **Config Location**: `/home/monitoring/jenkins/`
-- **Jenkins Config**: `/var/lib/jenkins/jobs/` (Jenkins server)
 
 ## Notes
 - 프로덕션은 main branch only, 수정 불가
 - dev environment는 feature branch 사용 권장
-- 모든 배포는 Teams notification 자동 발송
+- 모든 배포는 Teams Adaptive Card notification 자동 발송 (Power Automate 연동)
 - Config files는 git에 push하지 않음 (중앙 관리)
 - Harbor image scanning 정기적으로 확인
-- Jenkins job logs는 30일 보관 [TODO: 정책 확인 필요]
+- "Publish Over SSH" Jenkins plugin으로 SSH 배포

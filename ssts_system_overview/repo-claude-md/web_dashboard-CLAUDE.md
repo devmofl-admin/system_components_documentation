@@ -4,15 +4,18 @@
 TypeScript 모노레포 for SSTS (재고 관리) 웹 대시보드 및 API. 프론트엔드(Next.js), 백엔드(Koa.js), 백그라운드 워커(Express)를 포함하는 통합 시스템.
 
 ## Tech Stack
-- **Frontend**: Next.js, TypeScript, MobX (state management), React components
-- **Backend**: Koa.js, TypeORM, Koa middleware (koa-mongo, koa-typeorm, koa-knex, koa-redis, koa-s3)
+- **Frontend**: Next.js 12.3.7, React 17.0.2, TypeScript, MobX 5.15.4 (state management)
+- **Charting**: Chart.js, Plotly.js, Nivo
+- **Styling**: styled-components
+- **Backend**: Koa.js, TypeORM (~79 entities), Koa middleware (koa-mongo, koa-typeorm, koa-knex, koa-redis, koa-s3)
 - **Authentication**: Passport.js
-- **Real-time**: Socket.io
+- **Real-time**: Socket.io (진행중 작업의 실시간 현황 — 프론트엔드에서 Redis 구독, 백엔드/워커에서 발행)
 - **Worker**: Express, cron-based background jobs, pm2 managed
-- **Database**: MongoDB, PostgreSQL/Citus, Redis, S3
+- **Database**: MongoDB (primary), PostgreSQL/Citus (DualQueryClient — 아래 참고), Redis (pub-sub + 캐시), S3
 - **Testing**: Cucumber BDD + Playwright E2E
-- **Build**: npm/yarn
-- **Docker**: Dockerfile.app (frontend+api combined), Dockerfile.worker
+- **Build**: npm (npm workspaces monorepo)
+- **Runtime**: Node.js 22+
+- **Docker**: Dockerfile.app (node:22-slim, frontend+api combined), Dockerfile.worker (python:3.9)
 - **Deployment**: Jenkins pipelines
 
 ## Directory Structure
@@ -27,19 +30,45 @@ TypeScript 모노레포 for SSTS (재고 관리) 웹 대시보드 및 API. 프�
 │   ├── cron/                      # Scheduled jobs
 │   └── tasks/
 ├── lib/                           # Shared utilities & types
+│   └── query-client/              # DualQueryClient (아래 상세 참고)
+├── ai/                            # AI integration (prj22_ssts_interface — worker에서 직접 실행)
+├── docs/                          # 개발 과정 AI 툴 컨텍스트 관리용 (제거 가능)
 ├── test/                          # Test suite
 │   └── acceptance/                # Cucumber + Playwright E2E tests
+├── .env.example                   # 64개 환경변수 정의
 ├── docker-compose.yml
-├── Dockerfile.app
-├── Dockerfile.worker
+├── Dockerfile.app                 # node:22-slim 기반
+├── Dockerfile.worker              # python:3.9 기반
+├── CLAUDE.md                      # Claude Code 컨텍스트 (기존 존재)
 └── package.json
 ```
 
 ## Database Connections
-- **MongoDB**: via koa-mongo (real-time inventory sync)
+- **MongoDB**: via koa-mongo (real-time inventory sync) — primary data source
 - **PostgreSQL/Citus**: via koa-typeorm (entities), koa-knex (raw queries)
-- **Redis**: via koa-redis (caching)
+- **Redis**: via koa-redis (캐시 + pub-sub for Socket.io 실시간 갱신)
 - **S3**: via koa-s3 (file uploads)
+
+## DualQueryClient 상세
+`lib/query-client/`의 DualQueryClient는 MongoDB→SQL 마이그레이션이 아닌 **MongoDB 데이터 소스 이원화**:
+- **primary-client**: 기존 MongoDB collection 참조
+- **secondary-client**: PostgreSQL→MongoDB 연동 프로세스(Citus에서 동기화된 데이터)의 결과물인 새 MongoDB collection 참조
+- **현재 상태**: SQL로 전환된 엔티티 없음. 양쪽 모두 MongoDB를 참조하되, secondary는 Citus 데이터의 MongoDB 복제본을 사용
+
+## AI Integration (ai/ 디렉토리)
+- Worker 컨테이너(Dockerfile.worker, python:3.9) 안에서 `prj22_ssts_interface` Python 스크립트를 **직접 실행**
+- 실행된 AI Python 스크립트에서 필요시 **워커로 HTTP 요청**을 통해 통신 (양방향: worker→AI script 실행, AI script→worker HTTP)
+
+## MobX Store 구조
+- **sstsStore.ts** (126KB): SSTS(수요예측/재고관리) 대시보드의 거의 모든 클라이언트 상태를 관리하는 중앙 store
+- **exsightStore.ts** (76KB): **deprecated, 미사용** — 제거 가능
+- 리팩토링 계획 없음
+
+## Socket.io 실시간 기능
+현재 진행 중인 작업(배치, 동기화 등)의 **실시간 현황 파악**에 사용:
+- 프론트엔드에서 Redis를 구독 (pub-sub)
+- 백엔드 및 워커에서 작업 상태를 Redis로 발행
+- 프론트엔드가 발행된 정보를 받아 UI 자동 갱신
 
 ## Core Features (Business Logic)
 - **SSTS Inventory Management**: 탑텐, 남성복 두 브랜드의 재고 관리

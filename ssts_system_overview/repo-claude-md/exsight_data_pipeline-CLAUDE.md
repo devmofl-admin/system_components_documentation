@@ -1,422 +1,277 @@
 # exsight_data_pipeline CLAUDE.md
 
 ## Purpose
-Airflow DAGs for data ingestion, transformation, and serving. 두 가지 활성 branch: (1) OLD Airflow (MongoDB 파이프라인, Jenkins 배포), (2) NEW Airflow (Citus + meltano + dbt, 직접 배포).
+Airflow DAGs for data ingestion, transformation, and serving. **두 Airflow 모두 프로덕션으로 운영 중** (역할 분리):
+- **(1) OLD Airflow** (master) — **MongoDB 적재 담당**, Jenkins 배포, Airflow 2.3.2
+- **(2) NEW Airflow** (mf-seongbin-hong/issue859-new-airflow) — **Citus 적재 담당**, Docker Compose, **Airflow 3.1.5**
 
-## Tech Stack
-- **Orchestration**: Apache Airflow
-- **Database**: Citus (PostgreSQL distributed)
-- **Transform**: dbt (data_warehouse repo)
-- **Ingestion**: meltano + custom Python scripts
-- **Scheduler**: Celery workers
-- **Deployment**: Docker Compose
-- **Notifications**: Teams, OpsGenie
+## Tech Stack (NEW Airflow)
+- **Orchestration**: Apache Airflow 3.1.5 (SDK-based DAGs)
+- **Python**: 3.12.12 (Dockerfile: python:3.12.12-bookworm)
+- **Database**: Citus HA (PostgreSQL distributed, wan02.mofl.ai:44433)
+- **Transform**: dbt-postgres 1.9.0 (data_warehouse repo auto-pull)
+- **Ingestion**: Meltano (tap-postgres, tap-mysql, tap-mongodb → target-citus)
+- **Executor**: CeleryExecutor (Redis Sentinel HA broker, PostgreSQL result backend)
+- **Data Frames**: Polars + Pandas + ConnectorX + PyArrow
+- **Deployment**: Docker Compose with profiles (worker/non-worker/init/edge-worker)
+- **Notifications**: Microsoft Teams (Power Automate webhook) + OpsGenie
+- **Monitoring**: Flower (Celery UI, port 5555)
+- **Auth**: FAB Auth Manager (role-based access)
 
 ## Branch Strategy
 
-### Master Branch (OLD)
-- **Status**: Legacy (MongoDB 기반 파이프라인)
+### Master Branch (OLD) ← 프로덕션 (MongoDB 적재)
+- **Status**: **Active production** — MongoDB 데이터 적재 파이프라인 담당
+- **Airflow**: 2.3.2, Python 3.8.8
+- **DAGs**: 99개 파일, 87개 활성 (ssts/61, ssts_man/27, weather/4, stock_kr/2 등)
+  - `unused/` 5개 DAG: **완전 폐기됨** (삭제 가능)
+  - `test/` DAG: 개발 서버 트리거/로깅용, **현재 미사용**
+  - Weather DAG: 공공데이터포털 API 기반 기상 수집 (mid_weather, short_weather)
+  - Stock Korea/OpenDart DAG: **서비스에 영향 없음, 과거 프로젝트 중단분** (삭제 가능)
+  - 인프라 모니터링 DAG (5분 주기): **2024년 3월 이후 중지됨** (삭제 가능)
+- **Oracle Provider**: 코드에 존재하나 **현재 Oracle 연결 사용하지 않음** (제거 가능)
 - **Deployment**: Jenkins pipelines
 - **Consumer**: 기존 exsight_dash_daemon
-- **State**: Deprecated, 유지보수 모드
+- **src/main.py** (127KB, 2,927줄): CLI 기반 진입점(Entry Point). sys.argv 기반으로 60여 개 파이프라인 작업을 분기 실행하는 디스패처(Dispatcher). 리팩토링 계획 없음.
 
-### mf-seongbin-hong/issue859-new-airflow (NEW)
-- **Status**: Active (현재 프로덕션)
-- **Database**: Citus로 마이그레이션
-- **Deployment**: Docker Compose on ds8
-- **Features**:
-  - Data asset tracking (Airflow Assets)
-  - Data quality checks
-  - dbt integration
-  - Celery distributed execution
+### mf-seongbin-hong/issue859-new-airflow (NEW) ← 프로덕션 (Citus 적재)
+- **Status**: **Active production** on ds8 — Citus 데이터 적재 파이프라인 담당
+- **Airflow**: 3.1.5, Python 3.12.12
+- **DAGs**: 10개 활성
+- **Deployment**: Docker Compose (git pull → docker compose up)
+- **data_collection_py**: Docker 볼륨으로 마운트되어 있으나 **NEW Airflow에서는 사용되지 않음**
 
 ## NEW Airflow Architecture
 
-### Deployment
-- **Host**: ds8
-- **Runtime**: Docker Compose
-- **Services**:
-  - Airflow webserver (API, UI)
-  - Airflow scheduler (DAG 스케줄링)
-  - Celery workers (분산 태스크 실행)
-  - PostgreSQL (Airflow metadata DB)
-  - Redis (Celery broker)
+### Docker Compose Services
 
-## DAGs Overview
+| Service | Role | Profile | Port | Notes |
+|---------|------|---------|------|-------|
+| airflow-init | DB migration | init | - | `airflow db migrate` |
+| airflow-apiserver | REST API + Web UI | non-worker | 8080 (내부) | Healthcheck: `/api/v2/version` |
+| airflow-dag-processor | DAG 파싱 | non-worker | - | DAG 파일 처리 전담 |
+| airflow-scheduler | Task 스케줄링 | non-worker | - | Healthcheck: port 8974 |
+| airflow-triggerer | Async trigger | non-worker | - | Deferred/async tasks |
+| airflow-worker | Celery 태스크 실행 | worker | - | shm_size: 100GB |
+| airflow-edge-worker | Edge executor | edge-worker | - | mem_limit: 50GB (대안) |
+| flower | Celery 모니터링 | non-worker | 5555 | FLOWER_USERNAME/PASSWORD |
 
-### Ingestion DAGs (dags/ssts/ingestion/)
+**Network**: External overlay `data-net` (Swarm-based, Spark 접근용)
 
-#### `sync_dynamic_data_citus.py` - 06:00
-- **Purpose**: 동적 데이터 (MariaDB → Citus)
-- **Sources**: MariaDB (transactional)
-- **Targets**: Citus staging tables
-- **Type**: Full or incremental (설정 기반)
-
-#### `sync_static_data_citus.py` - 00:00
-- **Purpose**: 정적 마스터 데이터 (MariaDB → Citus)
-- **Sources**: Shop, Warehouse, Product categories
-- **Targets**: Citus dimension tables
-- **Frequency**: 매일 자정
-
-#### `sync_mariadb_incremental_data_citus.py` - 매 30분
-- **Purpose**: 자주 변경되는 데이터의 incremental sync
-- **Sources**: MariaDB (order, sale, transaction)
-- **Targets**: Citus (incremental tables)
-- **Watermark**: Last sync timestamp 기반
-
-#### `sync_mariadb_data_citus.py` - 09:00
-- **Purpose**: 종일 누적 데이터 최종 동기화
-- **Sources**: MariaDB
-- **Targets**: Citus (full refresh)
-
-#### `sync_dashboard_data.py` - [TODO: 시간 확인]
-- **Purpose**: 대시보드용 특화 데이터 준비
-- **Targets**: Redis (caching), MongoDB (aggregations)
-
-### Transform DAGs (dags/ssts/transform/)
-
-#### `dbt_without_ai.py` - 06:30
-- **Purpose**: AI 예측 불필요한 모델 실행
-- **Selector**: `daily_without_ai` (data_warehouse)
-- **Dependencies**: `sync_dynamic_data_citus` (06:00) 완료 필요
-- **Output**: Citus marts tables
-
-#### `dbt_with_ai.py` - 08:00
-- **Purpose**: AI 예측 결과를 포함한 모델 실행
-- **Selector**: `daily_with_ai` (data_warehouse)
-- **Dependencies**: `dbt_without_ai` + AI prediction service
-- **Output**: Citus marts tables (with predictions)
-
-#### `sync_active_shops_man.py` - 12:50
-- **Purpose**: 남성복 브랜드 active shops 동기화
-- **Source**: MariaDB (shop status)
-- **Target**: Citus + predbox schema
-- **Note**: predbox_distribution (12:55) 이전에 완료 필수
-
-#### `predbox_distribution.py` - 12:50 (또는 12:55)
-- **Purpose**: Logistics distribution 계산
-- **Service**: predbox 마이크로서비스 호출
-- **Dependencies**: active_shops_sync (12:50) 완료
-- **Output**: Citus predbox schema
-
-### Serving DAGs (dags/ssts/serving/)
-
-#### `serve_performance.py` - Monday 09:00
-- **Purpose**: 주간 성과 리포트 생성 및 배포
-- **Source**: Citus marts
-- **Target**: 대시보드, 이메일, S3
-
-#### `performance_daily.py` - 22:00
-- **Purpose**: 일일 성과 집계
-- **Frequency**: 매일
-- **Output**: Redis cache + 알림
-
-## Key Components
-
-### dbt Integration (dbt_tasks.py)
-
-```python
-# exsight_data_pipeline/dags/ssts/transform/dbt_tasks.py
-def run_dbt(selector, full_refresh=False):
-    # 1. data_warehouse repo pull (main branch)
-    # 2. dbt profile 설정 (~/.dbt/profiles.yml)
-    # 3. dbt run --selector {selector}
-    # 4. 결과 로깅 및 에러 처리
-```
-
-### Data Assets (citus_ha.py)
-
-Airflow Assets로 upstream data readiness 확인:
-```python
-# citus_ha.py
-citus_dynamic_data = AssetMaterialization(
-    name='citus_dynamic_data',
-    source='MariaDB',
-    description='동적 데이터 (매 30분 sync)'
-)
-
-# DAG에서 asset 사용
-@task
-def run_dbt():
-    # citus_dynamic_data asset 로드 확인 후 실행
-```
-
-### Error Notifications (de_utils.py)
-
-```python
-# exsight_data_pipeline/dags/utils/de_utils.py
-def notify_teams(message, severity='error'):
-    # Teams Webhook으로 알림 전송
-    # Severity: info, warning, error, critical
-
-def notify_opsgenie(alert_name, details):
-    # OpsGenie incident 생성 또는 자동 해결
-```
-
-## Build & Deploy
-
-### Local Development
-```bash
-# Airflow 초기화
-airflow db init
-
-# DAGs 경로 확인
-export AIRFLOW_HOME=/path/to/exsight_data_pipeline
-
-# 로컬 Airflow 실행 (단일 프로세스)
-airflow webserver -p 8080
-airflow scheduler
-
-# DAG 파일 체크
-airflow dags list
-airflow tasks list sync_dynamic_data_citus
-```
-
-### Docker Compose Deployment (ds8)
-
+### Deployment Procedure
 ```bash
 # 1. SSH to ds8
 ssh ds8
-
-# 2. 프로젝트 디렉토리
 cd /root/exsight_data_pipeline
 
-# 3. 최신 코드 pull
-git checkout mf-seongbin-hong/issue859-new-airflow
-git pull
+# 2. 최신 코드 pull
+git pull origin mf-seongbin-hong/issue859-new-airflow
 
-# 4. Docker Compose 시작 (환경 설정 변경 시)
-docker compose --profile worker down
-docker compose --profile worker up --build -d
+# 3-A. Non-worker 서비스 (scheduler, webserver, triggerer)
+docker compose --profile non-worker up -d --build
 
-# 5. DAGs 자동 마운트 (볼륨으로 바인딩)
-# → docker-compose.yml의 volumes 참고
+# 3-B. Worker 서비스 (Celery workers)
+docker compose --profile worker up -d --build
 
-# 6. 스케줄러 재시작 (DAG 변경 후)
-docker compose restart airflow-scheduler
+# 4. 초기화 (최초 또는 DB 변경 시)
+docker compose --profile init up
+
+# 5. 전체 재시작
+docker compose --profile '*' down --remove-orphans
+docker compose --profile non-worker up -d
+docker compose --profile worker up -d
 ```
 
-### DAG Deployment Flow
-1. Feature branch에서 개발
-2. Pull Request → Code Review
-3. mf-seongbin-hong/issue859-new-airflow에 merge
-4. Docker volume으로 자동 마운트
-5. Scheduler가 자동으로 DAG 감지
-6. 다음 스케줄 시간에 자동 실행
+## DAGs Overview (NEW Airflow — 10개)
 
-## Common Operations
+### Ingestion DAGs (dags/ssts/ingestion/)
 
-### Run DAG Manually
-```bash
-# UI: Airflow web UI (http://ds8:8080)
-# → DAG 선택 → 삼각형(▶) 클릭
+| DAG ID | Schedule (KST) | Source → Target | 데이터 |
+|--------|----------------|-----------------|--------|
+| `sync_dynamic_data_citus` | 06:00 | SSTS/Postgres → Citus HA | mf_shop_move, v_delv_indc, v_sale_new, v_wh_stock 등 8개 테이블 |
+| `sync_static_data_citus` | 00:30 | Reference data → Citus HA | 정적 마스터 데이터 |
+| `sync_mariadb_data_citus` | 00:00 | MariaDB → Citus | tbl_ssts_filter_hist, tbl_ssts_transfer |
+| `sync_mariadb_incremental_data_citus` | */30 09-23시 | MariaDB → Citus | tbl_company, tbl_ssts_req_distribution, mf_shop_move 등 incremental |
+| `sync_dashboard_data` | 08:41 | PKL → Citus → dbt → MongoDB | 대시보드용 데이터 |
 
-# CLI
-airflow dags trigger sync_dynamic_data_citus
-airflow dags trigger predbox_distribution
-```
+### Transform DAGs (dags/ssts/transform/)
 
-### Check DAG Status
-```bash
-# Web UI
-# → DAG Graph/Calendar view
+| DAG ID | Schedule (KST) | Purpose | dbt Selector |
+|--------|----------------|---------|-------------|
+| `dbt_transform_without_ai` | 06:30 | AI 불필요 모델 | `daily_without_ai` |
+| `dbt_transform` (with ai) | 08:00 | AI 예측 포함 모델 + predbox export | `daily_with_ai`, `predbox_export` |
+| `sync_active_shops_man` | 12:50 | 남성복 active shops 동기화 (계정 56→67, 66→68, 49→69, 61→70) | - |
+| `predbox_distribution` | 12:55 | Logistics distribution 계산 | predbox_export asset 대기 후 실행 |
 
-# CLI
-airflow dag-detail sync_dynamic_data_citus
-airflow task-instance-list sync_dynamic_data_citus
-```
+### Serving DAGs (dags/ssts/serving/)
 
-### View Logs
-```bash
-# Docker logs
-docker compose logs -f airflow-scheduler
+| DAG ID | Schedule (KST) | Purpose |
+|--------|----------------|---------|
+| `performance` | 월요일 07:00 | 주간 성과 지표 계산 |
+| `serve_performance` | 월요일 09:00 | 주간 성과 리포트 배포 |
+| `performance_daily` | 매일 22:00 | 일일 성과 집계 |
 
-# DAG run logs
-airflow logs sync_dynamic_data_citus --dag-id sync_dynamic_data_citus
+### Pricing/Prediction (dags/ssts/pricing_prediction/) — 비활성
+- `ssts_pricing_prediction_optimized_final.py` + 지원 함수 파일 6개
+- 현재 사용 여부 미확인
 
-# Web UI
-# → DAG → Run → Task → Log
-```
+## Meltano 설정
 
-### Debug Data Issues
+### Extractors (Data Sources)
 
-```sql
--- Citus에서 데이터 확인
-psql -h <citus-host> -U <user> -d ssts
+| Tap | Source | Host | Database/Schema |
+|-----|--------|------|----------------|
+| tap-postgres (ODW) | PostgreSQL (AWS RDS) | com-rds-odw...ap-northeast-2.rds.amazonaws.com:5432 | odw / mofl |
+| tap-postgres-citus | Citus Standard | wan02.mofl.ai:44445 | citus / raw |
+| tap-postgres-citus-ha | Citus HA | wan02.mofl.ai:44433 | citus / raw |
+| tap-mongodb | MongoDB (SSTS) | RS0 클러스터 | feature |
+| tap-mysql-ssts | MariaDB (SSTS) | mysql.mofl.ai:3306 | mofl |
+| tap-mysql-ssts_man | MariaDB (남성복) | mysql.mofl.ai:33061 | ssts_man |
 
-SELECT COUNT(*) FROM staging.stg_order;
-SELECT MAX(created_at) FROM staging.stg_order;
-```
+### Loaders (Destinations)
 
-### Clear Task State (Retry)
-```bash
-# Failed task 재실행
-airflow tasks clear \
-  sync_dynamic_data_citus \
-  -t sync_task \
-  -s 2026-03-11
+| Target | Method | Host | Schema |
+|--------|--------|------|--------|
+| target-citus | Overwrite + Upsert (on_conflict) | wan02.mofl.ai:44433 | raw |
+| target-citus-append_only | Append-only | wan02.mofl.ai:44433 | raw |
+| target-patroni-postgres | Overwrite (COPY) | Patroni HA RW endpoint | raw |
+| target-postgres | Overwrite | Standard Citus | raw |
+| target-jsonl | JSON Lines export | File system | - |
 
-# DAG run 재실행
-airflow dags clear sync_dynamic_data_citus \
-  -s 2026-03-11 \
-  -e 2026-03-11
-```
+### Meltano State Backend
+- **Type**: File-based (`/app/python_env/meltano/state`)
+- **Config Dir**: `python_env/meltano/ssts/extract/` (citus, odw, mofl_mariadb, mongo_ssts, mongo_ssts_man)
 
-## Configuration
+## dbt Integration
 
-### Environment Variables
-Docker Compose의 `.env` 파일:
-```
-AIRFLOW__CORE__EXECUTOR=CeleryExecutor
-AIRFLOW__CELERY__BROKER_URL=redis://redis:6379/0
-AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql://user:password@postgres:5432/airflow
+### dbt_tasks.py (dags/data_engineer/dbt_tasks.py)
 
-CITUS_HOST=<citus-host>
-CITUS_PORT=5432
-CITUS_USER=<user>
-CITUS_PASSWORD=<password>
-CITUS_DATABASE=ssts
-
-MARIADB_HOST=<mariadb-host>
-MARIADB_USER=<user>
-MARIADB_PASSWORD=<password>
-
-TEAMS_WEBHOOK_URL=<webhook>
-OPSGENIE_API_KEY=<key>
-```
-
-### Airflow Configuration
-`airflow.cfg` (또는 환경변수 AIRFLOW__* 로 override):
-```ini
-[core]
-parallelism = 32
-max_active_runs_per_dag = 2
-
-[celery]
-worker_concurrency = 8
-```
-
-## Monitoring & Alerting
-
-### Airflow UI
-- **URL**: http://ds8:8080
-- **Features**: DAG 상태, Task log, SLA monitoring
-
-### Alert Triggers
-DAG failure 시 자동 트리거 (on_failure_callback):
 ```python
-def alert_on_failure(context):
-    notify_teams(
-        f"DAG {context['dag'].dag_id} failed",
-        severity='error'
-    )
+# 1. setup_repository() — GitHub에서 data_warehouse repo clone/pull
+#    Repo: github.com/devmofl/data_warehouse.git
+#    Auth: mofl_devops_flow_github_token (Airflow connection)
+#    Target: /app/data_warehouse (force overwrite with remote main)
 
-dag = DAG(
-    ...,
-    on_failure_callback=alert_on_failure
-)
+# 2. setup_dbt_credential() — profiles.yml 생성
+#    Source: mofl_citus_ha_rw_conn (Airflow connection)
+#    Target: citus-ha profile → wan02.mofl.ai:44433/citus
+
+# 3. dbt 실행
+dbt deps --target citus-ha
+dbt run --selector <selector> --target citus-ha
+dbt test --select tag:oos_monitoring --target citus-ha
 ```
 
-### Celery Monitoring
-```bash
-# Worker 상태 확인
-docker compose exec celery-worker celery -A airflow.executors.celery_executor inspect active
+## Airflow Assets (Data Lineage)
 
-# Queue 상태
-docker compose exec celery-worker celery -A airflow.executors.celery_executor inspect queues
+### Citus HA Assets (14개) — dags/data_engineer/assets/citus_ha.py
+`mf_shop_move`, `mf_delv_indc`, `v_delv_indc`, `v_delv_reqst`, `v_delv_reqst_hist`, `v_sale_new`, `v_shop_move`, `v_shop_rnds_base`, `v_tran_spec`, `v_wh_rnds_base`, `v_inv_b2b_invnlist`, `v_shop_stock`, `v_wh_stock`
+
+### dbt Assets (5개) — dags/data_engineer/assets/dbt.py
+`mf_perf_idx_prdt`, `mf_perf_idx_prdt_color`, `mf_perf_idx_prdt_daily` (public schema), `run` (metadata), `predbox_export` (predbox schema)
+
+### Asset Flow
+- Ingestion DAGs → emit outlet assets (Meltano 완료 후)
+- Transform DAGs → wait for inlet assets (upstream 데이터 확인)
+- predbox_distribution → predbox_export asset 대기
+
+## Airflow Connections (Required)
+
+| Conn ID | Type | Purpose |
+|---------|------|---------|
+| mofl_citus_rw_conn | Postgres | Citus standard RW (wan01.mofl.ai:54444) |
+| mofl_citus_ha_rw_conn | Postgres | Citus HA RW (wan02.mofl.ai:44433) |
+| mofl_mariadb_ssts_r_conn | MySQL | MariaDB SSTS read (mysql.mofl.ai:3306/mofl) |
+| mofl_mariadb_ssts_man_r_conn | MySQL | MariaDB 남성복 read (mysql.mofl.ai:33061/ssts_man) |
+| mofl_mongo_ssts_r_conn | MongoDB | MongoDB SSTS read (RS0) |
+| mofl_devops_flow_github_token | HTTP | GitHub token (dbt repo pull) |
+| mofl_opsgenie_conn | OpsGenie | 알림 API key |
+
+## Notifications
+
+### Microsoft Teams (Primary)
+- **Plugin**: `plugins/notifiers.py` → `MsTeamsNotifier(BaseNotifier)`
+- **Webhook**: Power Automate workflow
+- **Triggers**: on_failure_callback (모든 DAG), DeadlineAlert (AsyncCallback)
+- **Format**: Adaptive Card (title + body with dag_id, task_id, run_id, error)
+
+### OpsGenie (Secondary)
+- **Hook**: `OpsgenieAlertHook` (via provider)
+- **Function**: `ops_genine_create_alert()` in de_utils.py
+- **Tags**: ["new_airflow", "data", "mofl"]
+
+## Celery Configuration
+
+- **Broker**: Redis Sentinel HA (`master_name: "mymaster"`)
+- **Result Backend**: PostgreSQL (`DB_CELERY_URL`)
+- **Visibility Timeout**: 21600초 (6시간)
+- **Worker shm_size**: 100GB (대규모 데이터 처리)
+- **Edge Worker mem_limit**: 50GB (경량 대안)
+- **Event Streaming**: worker_send_task_events + task_send_sent_event (Flower 실시간 모니터링)
+
+## Environment Variables (.env)
+
+```
+UID, DB_HOST, DB_USERNAME, DB_PASSWORD, DB_DATABASE
+DB_URL, DB_CELERY_URL
+REDIS_URL, REDIS_PASSWORD
+FLOWER_USERNAME, FLOWER_PASSWORD
+HOSTNAME (서버 식별)
+AIRFLOW_WEBSERVER_INTERNAL_PORT (41001)
+AIRFLOW_WEBSERVER_PORT (41002)
+AIRFLOW_WEBSERVER_SECRET_KEY, AIRFLOW_WEBSERVER_JWT_SECRET
+AIRFLOW_WEBSERVER_SSL_DIR
+AIRFLOW_WORKER_QUEUES (default: "default")
+AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION (ap-northeast-2)
+S3_BUCKET_NAME
+MELTANO_PROJECT_ROOT (/app/python_env/meltano/ssts)
+MELTANO_STATE_BACKEND_URI (file:///app/python_env/meltano/state)
 ```
 
-## Troubleshooting
+## Python Environments (python_env/)
 
-### DAG Not Showing in UI
-```bash
-# DAG 파일 syntax 오류 확인
-airflow dags list
-
-# 상세 에러 메시지
-python dags/ssts/ingestion/sync_dynamic_data_citus.py
-```
-
-### Task Stuck in Running State
-```bash
-# Task 강제 실패 처리
-airflow tasks failed-dependencies <dag_id> <task_id>
-
-# 또는 clear + retry
-airflow tasks clear <dag_id> -t <task_id>
-```
-
-### Citus Connection Issues
-- dbt_tasks.py에서 profile 설정 확인
-- ~/.dbt/profiles.yml 존재 여부 확인
-- Citus host/port/credentials 재확인
-
-### dbt Run Failure
-```bash
-# dbt 직접 실행 테스트
-cd data_warehouse
-dbt run --selector daily_without_ai --debug
-
-# 또는 Docker container에서
-docker compose exec airflow-scheduler \
-  bash -c "cd /data_warehouse && dbt run"
-```
-
-### Celery Worker Not Processing Tasks
-```bash
-# Redis 연결 확인
-docker compose exec redis redis-cli ping
-
-# Worker 로그 확인
-docker compose logs -f celery-worker
-
-# Worker 재시작
-docker compose restart celery-worker
-```
-
-### Memory/Performance Issues
-```bash
-# Celery task pool 조정 (docker-compose.yml)
-CELERY_POOL=prefork  # default
-CELERY_POOL=solo     # single threaded (테스트용)
-
-# Max task timeout 설정
-CELERY_TASK_TIME_LIMIT=3600
-```
-
-## Testing
-
-### DAG Validation
-```bash
-# DAG import 테스트
-python -m py_compile dags/ssts/transform/dbt_without_ai.py
-
-# Airflow syntax 체크
-airflow dags test sync_dynamic_data_citus 2026-03-11
-```
-
-### Local DAG Run
-```bash
-# Development mode (pm2 또는 로컬)
-airflow webserver -p 8080 &
-airflow scheduler &
-
-# DAG 트리거
-airflow dags trigger sync_dynamic_data_citus
-```
+| Directory | Python | Purpose |
+|-----------|--------|---------|
+| meltano/ssts/ | Rye-managed | Meltano extractors/loaders |
+| python3.8/ | 3.8 | Legacy compatibility |
+| citus_to_mongo/ | Rye-managed | Citus → MongoDB sync (dashboard data) |
+| pkl_to_citus/ | - | PKL → Citus AI prediction loader |
+| distribution_framework/ | - | Distribution algorithm (ARCHITECTURE.md 포함) |
 
 ## Key Files Reference
-- **DAGs**: `dags/ssts/` (ingestion, transform, serving)
-- **dbt Integration**: `dags/utils/dbt_tasks.py`
-- **Assets**: `dags/utils/citus_ha.py`
-- **Utilities**: `dags/utils/de_utils.py` (alerts, logging)
-- **Docker**: `docker-compose.yml`
-- **Config**: `.env` (environment variables)
+- **DAGs**: `dags/ssts/` (ingestion/, transform/, serving/, pricing_prediction/)
+- **Data Engineering**: `dags/data_engineer/` (dbt_tasks.py, de_utils.py, assets/, shuttle/, uri.py)
+- **Plugins**: `plugins/notifiers.py` (MsTeamsNotifier)
+- **Meltano**: `python_env/meltano/ssts/meltano.yml`
+- **Docker**: `docker-compose.yml` (7.2KB), `Dockerfile`, `entrypoint.sh`
+- **Celery**: `celery_config.py` (root + dags/ 중복)
+- **Airflow Config**: `_airflow.cfg` (93KB)
+- **SSL**: `ssl/` (fullchain.pem, privkey.pem)
+- **Env**: `.env`, `.env.example`, `.env.dev.example`
+
+## OLD Airflow (master branch) 상세
+
+> 운영 브랜치(master) 직접 분석 결과:
+> - **99개 DAG 파일**, 87개 활성 DAG 정의
+> - **DAG 분류**: ssts/ (61), ssts_man/ (27), weather/ (4), stock_kr/ (2), stock_index/ (1), data_engineer/ (1), finance/ (1), unused/ (5)
+> - **src/main.py**: 127KB, 2,927줄 (대규모 파이프라인 오케스트레이션)
+> - **Git Submodules**: `data_collection_py`, `exsight_data_reader` (둘 다 uninitialized 상태)
+> - **Oracle provider**: cx-Oracle 8.3.0 + apache-airflow-providers-oracle 3.6.0
+> - **Airflow 버전**: Apache Airflow 2.3.2
+> - **Python 베이스**: Python 3.8.8 (Dockerfile)
+> - **Technology**: PySpark 3.2.1, Pandas 1.1.5, Celery 5.2.7
+> - **인프라 모니터링 DAG** (`mofl_service_infra_monitoring`): 5분 주기 (`*/5 * * * *`)
+> - **주요 스케줄**: SSTS DAGs `31 5 * * *` (05:31 UTC ≈ 14:31 KST)
+> - **Dockerfiles**: `template/dev/Dockerfile`, `template/dev_airflow/Dockerfile` (Oracle client 포함)
+> - **delivery 브랜치와 차이**: DAG 수/구조 동일, 내용만 sanitized. delivery에서는 Dockerfile 삭제됨.
 
 ## Notes
-- NEW Airflow (mf-seongbin-hong/issue859-new-airflow)가 현재 프로덕션
-- 모든 데이터는 Citus로 통합 (MongoDB legacy 제거 중)
-- DAG 스케줄 순서 엄수: 06:00 (ingestion) → 06:30 (dbt) → 08:00 (dbt with ai) → 12:50 (predbox)
-- Teams + OpsGenie 통합으로 24/7 모니터링
-- Celery workers는 대량 병렬 처리 가능 (설정 기반)
-- dbt profile 반드시 존재해야 함 (dbt_tasks.py에서 생성 또는 사전 설정)
+- NEW Airflow (mf-seongbin-hong/issue859-new-airflow)가 현재 프로덕션, **Airflow 3.1.5**
+- OLD Airflow (master)에 99개 DAG 여전히 존재 — 폐기 여부 확인 필요
+- Meltano + target-citus upsert가 NEW의 핵심 ingestion 방식
+- Citus 2개 클러스터: Standard (wan01:54444) + HA (wan02:44433)
+- DAG 스케줄 순서 엄수: 00:30 (static) → 06:00 (dynamic) → 06:30 (dbt) → 08:00 (dbt+ai) → 08:41 (dashboard) → 12:50 (shops) → 12:55 (predbox) → 22:00 (daily perf)
+- Teams webhook (Power Automate) + OpsGenie 알림
+- Celery workers shm_size 100GB — 대규모 데이터 처리 최적화
+- dbt repo는 GitHub에서 자동 clone (mofl_devops_flow_github_token 필수)
+- entrypoint.sh가 meltano install 자동 실행

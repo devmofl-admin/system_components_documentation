@@ -3,12 +3,15 @@
 ## Purpose
 Prometheus, Grafana, Loki stack for comprehensive monitoring and observability. Infrastructure metrics, application logs, and alerting rules 정의 및 관리.
 
-## Tech Stack
-- **Metrics**: Prometheus (time-series database)
-- **Visualization**: Grafana (dashboards, alerts)
-- **Logs**: Loki (log aggregation)
-- **Alerting**: AlertManager (alert routing, grouping)
-- **Exporters**: Node Exporter, cAdvisor, custom exporters (10+ types)
+## Tech Stack (코드 확인)
+- **Metrics**: Prometheus v2.48.0 (custom build, retention 30d, scrape 10s, eval 10s)
+- **Visualization**: Grafana v11.1.3-ubuntu (dashboards + Grafana-managed alerting)
+- **Logs**: Loki v2.9.1 (HTTPS + basic auth, Nginx proxy)
+- **Alerting**: Grafana Alerting (NOT AlertManager — alert rules in grafana/provisioning/alerting/)
+- **Exporters (13 types)**: node_exporter, mysqld, mongodb, mktxp (MikroTik), cadvisor, dcgm (GPU), postgre, statsd (Airflow), celery, hadoop_and_spark, wireguard, blackbox, pushgateway
+- **Custom**: disk_life_span_exporter, PatEtcdHealth, aipickle
+- **Auth**: htpasswd basic auth + TLS for all scrape targets
+- **Config Templating**: confd (prometheus.yml.tmpl → prometheus.yml)
 - **IaC**: Docker Compose, YAML configuration
 
 ## Architecture
@@ -528,10 +531,35 @@ bash scripts/restore.sh <backup-file>
 - **AlertManager Config**: `alertmanager/alertmanager.yml`
 - **Main Compose**: `docker-compose.yml`
 
+## Alert Rules (코드 확인: grafana/provisioning/alerting/)
+- **alert_rules.yaml**: CPU alerts (threshold >95%)
+- **service_queue_alerts.yaml**: Queue/messaging alerts
+- **web_alerts.yaml**: Web service health checks
+- **moflai_alerts.yaml**: AI service alerts
+- **spark_job_alerts.yaml**: Spark job completion
+- **mongodb_alerts.yaml**: MongoDB metrics
+- **postgre_alerts.yaml**: PostgreSQL metrics
+- Python 스크립트로 alert 자동 생성: `monitor/grafana/scripts/`
+
+## Collectors (코드 확인: collector/ 디렉토리)
+각 수집 대상별 독립 Docker Compose 구성:
+- **log_and_metric**: per-host rsyslog + node_exporter
+- **mongodb**: 중앙 MongoDB collector
+- **mysql**: 중앙 MySQL collector
+- **postgre**: PostgreSQL collector
+- **airflow_worker**: Celery + StatsD
+- **hadoop_and_spark**: Hadoop Namenode + Spark Master
+- **wireguard**: WireGuard VPN endpoints
+- **mktxp**: MikroTik RouterOS
+- **dcgm_exporter**: GPU metrics
+- **blackbox_exporter**: HTTP health checks
+- **pushgateway**: Push-based metrics
+
 ## Notes
 - .gitignore: env/, certs/, data/ directories (never commit)
-- Retention policy: Prometheus 15d, Loki 30d [TODO: 정책 확인]
-- Exporters는 각 서버의 docker network에 배포
-- AlertManager는 여러 notification channel 지원
-- Grafana는 multi-user, RBAC 설정 가능
-- Prometheus는 federated queries로 여러 인스턴스 aggregation 가능
+- Retention: Prometheus 30d (`--storage.tsdb.retention.time=30d`), Loki configurable
+- Exporters는 gateway 패턴으로 collector/ 디렉토리에서 관리
+- Grafana Alerting 사용 (AlertManager 별도 아님)
+- Prometheus admin API 활성화 (관리용)
+- Prometheus config는 confd 템플릿 (`prometheus.yml.tmpl`)으로 동적 생성
+- 모든 scrape target은 HTTPS + basic auth 필수

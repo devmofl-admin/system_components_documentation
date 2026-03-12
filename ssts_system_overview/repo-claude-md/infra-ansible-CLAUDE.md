@@ -3,12 +3,14 @@
 ## Purpose
 Ansible playbooks for infrastructure operations. Shell-based automation for server provisioning, service management, configuration updates, and maintenance tasks.
 
-## Tech Stack
-- **Orchestration**: Ansible
-- **Language**: YAML (playbooks), Shell (modules)
-- **Inventory**: hosts.ini, hosts.yml (서버 목록)
-- **Roles**: Modular playbooks
-- **Execution**: ansible-playbook, ansible command
+## Tech Stack (코드 확인)
+- **Orchestration**: Ansible (remote_user: monitoring)
+- **Language**: YAML (26 playbooks), Shell (35+ scripts), Jinja2 (9 templates), Python
+- **Inventory**: playbooks/hosts.yaml (groups: citus_coordinator, citus_workers, ds1-ds6, ai5 등)
+- **Config**: ansible.cfg (host_key_checking disabled, timeout 30s)
+- **Fact Cache**: jsonfile at `/home/monitoring/ansible/fact_cache`
+- **Log**: `/home/monitoring/ansible/playbooks/ansible.log`
+- **Backup**: S3 Glacier IR (bucket: mofl.backupdata, region: ap-northeast-2)
 
 ## Directory Structure
 ```
@@ -478,10 +480,55 @@ FAILED - UNREACHABLE! => {"msg": "Failed to connect to the host"
 - **Config**: `ansible.cfg`
 - **Variables**: `group_vars/`, `host_vars/`
 
+## 실제 Playbooks (코드 확인: 26개)
+
+### Citus 클러스터 (6)
+- `deploy_citus_coordinator.yml` — Coordinator (/nvme/citus_coord_prod)
+- `deploy_citus_worker.yml` — Workers (/citus/citus_prod)
+- `deploy_citus_standby_coordinator.yml` — Standby coordinator
+- `deploy_citus_standby_workers.yml` — Standby workers
+- `manage_citus_cluster.yml` — status/start/stop/restart/logs
+- `prepare_citus_prod.yml` — Production 준비
+
+### 배포 & 설정 (10)
+- `deploy_exporter.yml` — Node Exporter, Promtail, cAdvisor
+- `deploy_fail2ban.yml` — Fail2Ban (djds5)
+- `deploy_harbor_cert.yml` — Harbor 인증서
+- `deploy_sshkey.yml` — SSH 키 배포 (morir@sungyoon)
+- `deploy_crontab.yml` — Cron job 스케줄 (ds1-ds6)
+- `deploy_crontab_check.yml` — Cron 검증
+- `deploy_docker_container_info.yml`, `deploy_process_info.yml` — 정보 수집
+- `deploy_collect_logs.yml` — 로그 수집
+- `deploy_claude_code.yml` — Claude Code 설치
+
+### 데이터 & 백업 (2)
+- `backup_data_s3.yml` — S3 Glacier 백업 (compress + GLACIER_IR)
+- `collect_hardware_info.yml` — 하드웨어 인벤토리 (dmidecode, lscpu, nvidia-smi, lsblk)
+
+### 보안 & 모니터링 (3)
+- `deploy_ForeignIP.yml` / `execute_ForeignIP.yml` — 외국 IP 모니터링
+- `deploy_shutdown.yml` — 서버 셧다운
+
+### 기타 (5)
+- `deploy_file.yml`, `delete_files.yml`, `update_docker_restart_policy.yml`
+- `deploy_aws_cli.yml`, `aws_cli_examples.yml`
+
+## 주요 Scripts (files/ 디렉토리, 35+)
+- `backupToS3.sh`, `dailyBackupToS3.sh`, `dailyBackupToDS1NFS.sh` — 백업
+- `mtrForeignConnections.sh` — 외국 IP 모니터링
+- `cbForgCon_teams_alert.sh`, `np_teams_alert.sh` — Teams 알림
+- `citus_prepared_rollback.sh` — Citus 롤백
+- `etcd_defrag.sh` — etcd 디프래그
+- `ipsec_watch.sh` — IPsec 터널 모니터링
+- `cleanup_harbordocker_images.sh` — Harbor 이미지 정리
+- `delete_spark_worker_work.sh` — Spark 정리 (cron target)
+- `install_nvidia_container_toolkit.sh` — GPU 지원
+
 ## Notes
 - Ansible은 agentless (각 서버에 agent 설치 불필요)
-- SSH key 기반 인증 권장
-- Playbooks는 멱등성(idempotent) 갖추기
+- remote_user: monitoring (ansible.cfg 기본값)
+- SSH key 기반 인증 (host_key_checking disabled)
+- 전통적인 roles/ 구조 없음 — playbooks에 직접 태스크 정의
+- group_vars/host_vars도 없음 — vars/backup_config.yml + 인라인 변수
+- .claude/command/ 디렉토리에 Claude 명령어 (ansiblerun, gitpush 등)
 - `--check` 모드로 사전 테스트 권장
-- Production 배포 전 staging에서 테스트 필수
-- Vault로 민감한 정보 보호 (비밀번호, API keys)

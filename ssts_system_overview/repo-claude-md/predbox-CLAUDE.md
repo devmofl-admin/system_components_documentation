@@ -4,12 +4,17 @@
 TypeScript 마이크로서비스 for logistics distribution. Citus DB에서 dbt로 생성된 데이터를 읽어 배송 분배 알고리즘 실행.
 
 ## Tech Stack
-- **Language**: TypeScript/JavaScript
-- **Runtime**: Node.js
-- **Database**: Citus (PostgreSQL distributed)
-- **Container**: Docker
+- **Backend**: NestJS (TypeScript), Passport.js (JWT auth), TypeORM
+- **Frontend**: React 19 + Vite, Zustand (state), React Query, Tailwind CSS
+- **Visualization**: deck.gl (mapbox), maplibre-gl, plotly.js
+- **Runtime**: Node.js 20+ (>=18 required)
+- **Database**: PostgreSQL 15 (Citus distributed), schema: `predbox`
+- **Python**: Distribution CLI framework (subprocess 호출, timeout 120s)
+- **Container**: Docker multi-stage (Node 20-alpine + Nginx + Supervisord + Python 3)
 - **Scheduling**: Airflow DAG (external trigger)
-- **Port**: 42340
+- **Ports**: Production: 42333 (frontend), 42334 (backend) / Test: 42335, 42336
+- **Auth**: JWT + Cookie, RBAC (Admin, User, Viewer)
+- **API Docs**: Swagger at `/api-docs`
 
 ## Architecture
 
@@ -23,20 +28,36 @@ TypeScript 마이크로서비스 for logistics distribution. Citus DB에서 dbt�
 - **Active Shop Sync**: 12:50 (MariaDB → Citus)
 - **Data Ready**: 12:50까지 모든 데이터 준비 완료되어야 함
 
-## Directory Structure
+## Directory Structure (코드 확인)
 ```
 predbox/
-├── src/
-│   ├── index.ts              # Application entry point
-│   ├── api/                  # Express API routes
-│   ├── services/             # Business logic (distribution algorithm)
-│   ├── models/               # TypeScript interfaces
-│   └── db/                   # Citus connection & queries
-├── docker/
-│   └── Dockerfile
-├── .env.example
-├── package.json
-└── tsconfig.json
+├── backend/                     # NestJS API
+│   ├── src/
+│   │   ├── app.module.ts        # Main module (TypeORM config: pool 5-30, timeout 15s)
+│   │   ├── auth/                # JWT auth (cookie + JWT strategy, RBAC)
+│   │   ├── locations/           # Shop/warehouse location 관리
+│   │   ├── transfers/           # 매장 간 이동 + adequacy 분석
+│   │   ├── product-table/       # 제품 재고/가용성
+│   │   ├── pending-transfer/    # 보류 이동 추적
+│   │   ├── active-shops/        # 활성 매장/창고 관리
+│   │   ├── reviewer/            # 리뷰/승인 워크플로우
+│   │   ├── shop-metrics/        # 매장 적정성/영향 분석
+│   │   ├── filter-set/          # 저장된 필터 설정
+│   │   ├── final-qty-change-log/ # 재고 변경 감사 로그
+│   │   └── distribution/        # Python CLI 통합 (재고 최적화)
+│   └── .env.example
+├── frontend/                    # React 19 + Vite
+│   ├── src/
+│   │   ├── pages/               # 라우트 페이지
+│   │   ├── features/            # 기능 모듈
+│   │   ├── shared/              # 공통 유틸리티/위젯
+│   │   └── entities/            # 타입 정의
+│   └── .env.example
+├── packages/shared-types/       # 공유 TypeScript 타입
+├── distribution/                # Python CLI 배포 프레임워크
+├── docker-compose.yml           # Dev (postgres:15 + backend + frontend)
+├── Dockerfile                   # Production multi-stage
+└── package.json                 # npm workspaces monorepo
 ```
 
 ## Build & Deploy
@@ -177,14 +198,25 @@ npm run test:integration
 curl http://ds8:42340/api/distribution/status
 ```
 
+## API Endpoints (주요)
+- `POST /auth/login`, `POST /auth/logout`, `GET /auth/check` — 인증
+- `GET/POST /transfers` — 이동 주문 목록/생성
+- `GET /transfers/adequacy-detail` — 적정성 분석
+- `POST /reviewer/target-items`, `/review-data`, `/chart-data` — 리뷰 워크플로우
+- `GET/POST/PUT/DELETE /active-shops` — 활성 매장 CRUD
+- `POST /shop-metrics/shop-metrics` — 매장 메트릭 계산
+
 ## Key Files
-- **Entry**: `src/index.ts`
-- **API Routes**: `src/api/routes.ts`
-- **Distribution Logic**: `src/services/distributionService.ts`
-- **DB Queries**: `src/db/citusCounts.ts`
+- **Backend Entry**: `backend/src/main.ts`
+- **App Module**: `backend/src/app.module.ts` (TypeORM + DB 설정)
+- **Distribution**: `backend/src/distribution/` (Python subprocess 호출)
+- **Frontend Entry**: `frontend/src/main.tsx`
+- **Shared Types**: `packages/shared-types/`
 
 ## Notes
 - Citus는 distributed PostgreSQL이므로 distribution keys 주의 필요
 - 12:55 이전에 모든 upstream data 준비 필수
-- 배포 전 local에서 Citus connection 테스트 권장
-- Dockerfile은 multi-stage build 권장 (TypeScript 컴파일 시간 단축)
+- Production은 Nginx + Node.js + Python을 supervisord로 관리
+- Distribution CLI: Python subprocess (DISTRIBUTION_PYTHON_PATH 환경변수 필요)
+- DB pool: 5-30 connections, connection timeout 15s, idle timeout 30s
+- Jenkins pipeline: predbox_deploy.groovy (main push → ds8 자동 배포)

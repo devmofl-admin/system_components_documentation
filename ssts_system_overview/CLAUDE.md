@@ -1,6 +1,6 @@
 # MOFL (모플) - CLAUDE.md
 
-**Last Updated:** 2026-03-11
+**Last Updated:** 2026-03-12
 **Scope:** SSTS (신성통상) service infrastructure only
 **Organization:** devmofl (GitHub)
 
@@ -36,7 +36,7 @@ The system combines:
 ### Customer Architecture
 - **On-premise infrastructure**: Daejeon, South Korea (IDC + Server Room + Office)
 - **Hybrid deployment**: Primarily on-premise with some AWS services
-- **Database strategy**: Legacy MongoDB → New Citus (distributed PostgreSQL) via Airflow + dbt
+- **Database strategy**: MongoDB (OLD Airflow 적재) + Citus (NEW Airflow 적재) — 두 시스템 병행 운영
 
 ---
 
@@ -48,40 +48,41 @@ All repositories are in the **devmofl** GitHub organization.
 
 #### 1. **web_dashboard** (TypeScript/Node.js)
 **Purpose:** Web frontend + API + background workers
-**Tech Stack:** Next.js, Koa.js, Express, MobX, TypeORM, Socket.io
+**Tech Stack:** Next.js 12.3.7, React 17.0.2, Koa.js, Express, MobX 5.15.4, TypeORM (~79 entities), Socket.io
+**Runtime:** Node.js 22+ (Dockerfile.app: node:22-slim), Python 3.9 (Dockerfile.worker)
 **Structure:**
 ```
 web_dashboard/
 ├── web/              # Next.js frontend
 ├── api/              # Koa.js API server
 ├── worker/           # Express background workers
-└── lib/              # Shared TypeORM models + utilities
+├── ai/               # AI integration (prj22_ssts_interface)
+├── lib/              # Shared TypeORM models + utilities
+│   └── query-client/ # DualQueryClient (MongoDB 이원화 — primary: 기존, secondary: Citus→MongoDB 동기화분)
+├── docs/             # 개발 과정 AI 툴 컨텍스트 관리용 (제거 가능)
+└── .env.example      # 64개 환경변수 정의
 ```
 **Deployment:** Jenkins pipeline → Harbor → SSH deploy
 **Environment:** Separate pipelines for ssts and ssts_man
 **Config Location:** `/home/monitoring/jenkins/web_dashboard_config/`
 
-#### 2. **predbox** (TypeScript/Node.js)
-**Purpose:** Logistics distribution service
-**Deployment:** Docker container on ds8 (port 42340)
-**Database:** Reads from Citus DB (dbt-transformed models)
-**Role:** Receives forecast output, syncs to external logistics systems
-**Update Procedure:**
-```bash
-ssh ds8
-cd /path/to/predbox
-git pull origin main
-docker rm -f predbox
-docker build -t predbox .
-docker run -d --name predbox -p 42340:42340 predbox
-```
+#### 2. **predbox** (NestJS + React 19)
+**Purpose:** Logistics intelligence platform — 재고 분배, 매장 간 이동, 적정성 분석
+**Deployment:** Docker multi-stage (Node 20 + Nginx + Python 3, supervisord) on ds8
+**Ports:** Production 42333(frontend)/42334(backend), Test 42335/42336
+**Database:** PostgreSQL/Citus (schema: predbox, TypeORM, connection pool 5-30)
+**Auth:** JWT + Cookie, RBAC (Admin/User/Viewer), Swagger at /api-docs
+**Features:** deck.gl 맵, Plotly 차트, Python distribution CLI (subprocess, 120s timeout)
+**Role:** Receives forecast output, manages inter-shop transfers, adequacy analysis
+**Jenkins:** predbox_deploy.groovy → main push 시 자동 배포
 
-#### 3. **exsight_dash_deamon** (JavaScript/Node.js + Python)
-**Purpose:** Batch daemon - core data synchronization
-**Deployment:** pm2 on ds0 container
-**Batches (6 total):**
-- `batch_ssts`: Sync women's brand sales/inventory from MariaDB → MongoDB
-- `batch_ssts_man`: Sync men's brand sales/inventory from MariaDB → MongoDB
+#### 3. **exsight_dash_deamon** (Node.js 16 + Python 3.9)
+**Purpose:** Batch daemon - core data synchronization (app.js 772KB, ssts_common.js 220KB)
+**Deployment:** Docker (python:3.9 + Node 16) + pm2 on ds0 (prod: 58401/58402), ds8 (test: 42203/42204)
+**DB Connections:** MongoDB, MySQL, PostgreSQL/Citus, Redis, Spark (hf-master:7077), HDFS
+**Batches (7 total):**
+- `batch_ssts`: Sync 탑텐 sales/inventory (06:16 sync → 06:40 preAgg → 08:45 spark → 12:00 re-sync → 18:00 AI dev update)
+- `batch_ssts_man`: Sync 남성복 (06:12 → 06:30 → 08:30 → 12:00 → 18:00)
 - `batch_ssts_dev`: Dev version of ssts batch
 - `batch_ssts_man_dev`: Dev version of ssts_man batch
 - `batch_sold_out`: Stock/distribution data from HDFS
@@ -110,46 +111,62 @@ pm2 restart <batch_name>
 **Purpose:** Orchestrates data transformation pipeline via Airflow DAGs
 **Critical:** TWO separate implementations exist:
 
-**Branch 1: `master` (Legacy)**
-- Old Airflow setup
-- Reads from MongoDB
-- Deployed via Jenkins
-- **Status:** Still running but being phased out
+**Branch 1: `master` — 프로덕션 (MongoDB 적재 담당)**
+- Old Airflow 2.3.2, Python 3.8.8 (Dockerfile)
+- 99 DAG 파일, 87 활성 정의: ssts/(61), ssts_man/(27), weather/(4), stock_kr/(2), stock_index/(1), data_engineer/(1), finance/(1), unused/(5)
+- src/main.py: 127KB, 2,927줄 — CLI 기반 Entry Point, sys.argv로 60여 개 파이프라인 작업을 분기 실행하는 디스패처
+- Git submodules: `data_collection_py`, `exsight_data_reader` (둘 다 uninitialized)
+- unused/ DAG 5개: **완전 폐기** (삭제 가능), test/ DAG: **미사용** (개발서버 로깅용)
+- Weather DAG: 공공데이터포털 API 기상 수집, Stock/OpenDart DAG: **과거 프로젝트 중단분, 영향 없음**
+- Oracle: cx-Oracle 존재하나 **현재 미사용** (제거 가능)
+- 인프라 모니터링 DAG: **2024년 3월 이후 중지됨**
+- delivery 브랜치: master와 DAG 수/구조 동일, 회사명/URL만 sanitized
+- **Status:** **Active production** — MongoDB 데이터 적재 파이프라인
 
-**Branch 2: `mf-seongbin-hong/issue859-new-airflow` (Current)**
-- New Airflow on ds8
-- Uses **Celery workers** for distributed task execution
-- Reads from MariaDB, writes to Citus via meltano + dbt
-- **This is the primary branch for new features**
-- Syncs dynamic customer data, product data, order records
-
-**DAG Schedule (see Daily Operation Timeline below):**
-- `sync_dynamic_data`: 06:00 KST (customer raw data)
-- `dbt_without_ai`: 06:30 KST (dbt models not requiring AI)
-- `dbt_with_ai`: 08:00 KST (dbt models using AI predictions)
-- `sync_mariadb_to_citus`: 09:00 KST + incremental every 30min
+**Branch 2: `mf-seongbin-hong/issue859-new-airflow` — 프로덕션 (Citus 적재 담당)**
+- **Airflow 3.1.5**, Python 3.12.12, Docker Compose on ds8
+- **Executor**: CeleryExecutor (Redis Sentinel HA broker, PostgreSQL result backend)
+- **Ingestion**: Meltano (tap-postgres/mysql/mongodb → target-citus upsert)
+- **Transform**: dbt-postgres 1.9.0 (data_warehouse repo 자동 clone from GitHub)
+- **Services**: apiserver, dag-processor, scheduler, triggerer, worker (shm 100GB), flower (5555)
+- **10 Active DAGs** (vs master의 99개):
+  - Ingestion: sync_dynamic_data (06:00), sync_static_data (00:30), sync_mariadb (00:00), sync_mariadb_incremental (*/30 09-23시), sync_dashboard_data (08:41)
+  - Transform: dbt_without_ai (06:30), dbt_with_ai (08:00), sync_active_shops_man (12:50), predbox_distribution (12:55)
+  - Serving: performance (Mon 07:00), serve_performance (Mon 09:00), performance_daily (22:00)
+- **Citus 2 clusters**: Standard (wan01.mofl.ai:54444) + HA (wan02.mofl.ai:44433)
+- **Airflow Assets**: 14 Citus HA raw table assets + 5 dbt assets (data lineage tracking)
+- **Notifications**: Teams (Power Automate) + OpsGenie, MsTeamsNotifier plugin
 
 **Update Procedure:**
 ```bash
 ssh ds8
-cd /path/to/exsight_data_pipeline
+cd /root/exsight_data_pipeline
 git pull origin mf-seongbin-hong/issue859-new-airflow
-# For env/compose changes:
-docker compose down
-docker compose up --build -d
-# Monitor logs:
-docker compose logs -f airflow-webserver
+# Profile 기반 배포:
+docker compose --profile non-worker up -d --build  # scheduler/webserver
+docker compose --profile worker up -d --build      # Celery workers
+# 전체 재시작:
+docker compose --profile '*' down --remove-orphans
+docker compose --profile non-worker up -d && docker compose --profile worker up -d
 ```
 
+**Airflow Connections (필수):** mofl_citus_ha_rw_conn, mofl_citus_rw_conn, mofl_mariadb_ssts_r_conn, mofl_mariadb_ssts_man_r_conn, mofl_mongo_ssts_r_conn, mofl_devops_flow_github_token, mofl_opsgenie_conn
 **Config Location:** `/home/monitoring/jenkins/airflow/exsight_data_config/`
 
 #### 5. **data_warehouse** (Python/dbt)
 **Purpose:** dbt models for data transformation in Citus
-**Database:** Citus (PostgreSQL distributed)
+**Project Name:** `ssts` (dbt_project.yml 내 name: 'ssts') ※ delivery 브랜치에서는 'client'로 sanitize됨
+**Database:** Citus (PostgreSQL distributed), distribution key: product_id
+**Package Manager:** Rye (pyproject.toml), Python 3.12.9
 **Layers:**
 - `staging/`: Raw data pulled from MariaDB
-- `intermediate/`: Cleansed, joined, intermediate models
+- `intermediate/`: Cleansed, joined, intermediate models (indexes, out-of-stock, overstock)
 - `marts/`: Final analytical tables consumed by web dashboard + predbox
+  - 추가 확인된 모델: `fct_warehouse_inventory`, `fct_target_shop_product`, `fct_loss`
+  - simulation 모델: 비활성화 상태 (`+enabled: false`)
+- `seeds/`: 10개 CSV 파일 (shop_location, warehouse_seed, product_color 등) ※ delivery 브랜치에서는 삭제됨
+- `delivery/`: 외부 SI/SM 전달용 복사본 (sanitized)
+- `.env.example`: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 
 **Branch Strategy:** Only `main` branch matters (new Airflow auto-pulls)
 **Update Procedure:** Simply push to main; new Airflow will auto-pull and run models
@@ -161,39 +178,46 @@ docker compose logs -f airflow-webserver
 
 ### Infrastructure Repositories
 
-#### 6. **Infra** (Shell/IaC)
+#### 6. **Infra** (Docker Compose/IaC)
 **Purpose:** Infrastructure as Code for on-premise setup
 **Location:** djds1 server
-**Manages:** Harbor (Docker registry), Jenkins, Traefik, Redis, etcd, network configs
-**Usage:** Document all infra changes here
+**Manages:** Traefik v2.10, Harbor v2.12.0 (harbor.mofl.ai:49543), Jenkins (port 49330), Redis 7.2.5, etcd 3.5 (3-node: djds3/ds12/ec2-web mTLS), Citus (Patroni HA), MongoDB 5.0.9, VPN (IPsec+Keepalived), PostgREST
+**Key URLs:** jenkins.mofl.ai, harbor.mofl.ai:49543, grafana.mofl.ai, prometheus.mofl.ai, airflow.mofl.ai
 
-#### 7. **infra-ansible** (Shell)
-**Purpose:** Ansible playbooks for infrastructure operations
-**Usage:** Deploy config changes, restart services, infrastructure automation
+#### 7. **infra-ansible** (Ansible/YAML)
+**Purpose:** 26 Ansible playbooks + 35 shell scripts for infrastructure operations
+**Key Features:** Citus 클러스터 관리 (6 playbooks), S3 Glacier 백업, 모니터링 exporter 배포, Fail2Ban, SSH 키 관리
+**Remote User:** monitoring
+**Backup:** S3 Glacier IR (mofl.backupdata, ap-northeast-2)
 
-#### 8. **monitoring** (Python)
-**Purpose:** Prometheus, Grafana, Loki Infrastructure as Code
-**Manages:** Alert rules (Prometheus alerting rules), Grafana dashboards, log aggregation
-**Alert Integration:** OpsGenie + Microsoft Teams
+#### 8. **monitoring** (Docker Compose/Python)
+**Purpose:** Prometheus v2.48.0, Grafana v11.1.3, Loki v2.9.1 observability stack
+**Manages:** Grafana-managed alert rules (7종: CPU, queue, web, AI, spark, mongodb, postgresql), 13 exporter types
+**Collectors:** per-host log_and_metric, mongodb, mysql, postgre, airflow_worker, hadoop_and_spark, wireguard, mktxp, GPU 등
+**Config:** confd 템플릿 기반 Prometheus 동적 설정, 모든 target HTTPS + basic auth
 
 #### 9. **CI-CD-pipeline** (Groovy)
-**Purpose:** Jenkins pipeline scripts for all service deployments
+**Purpose:** 26 Jenkins Groovy 파이프라인 (jenkins.mofl.ai)
+**Registry:** harbor.mofl.ai:49543 (web/predbox/ai projects)
 **Key Pipelines:**
-- `web_dashboard_ssts`: Deploy web dashboard to ssts environment
-- `web_dashboard_ssts_man`: Deploy web dashboard to ssts_man environment
-- `exsight_data_pipeline`: Legacy Airflow deployment
-- `predbox`: predbox deployment
-- Other infrastructure automation scripts
+- Web Dashboard: 6 pipelines (prod/test/dev/feature × ssts/ssts_man) → ec2, ai4, ds0
+- Daemon Worker: 5 pipelines → ds0(58401/58402), ds8(42203/42204), memory 10g
+- Predbox: 2 pipelines (main/test GitHub trigger) → ds8(42333-42336)
+- AI: 1 pipeline (ts_engine) → ai7(22022-22024)
+- Airflow: 1 pipeline (config → 7 MongoDB cluster nodes)
+**Notification:** Teams Adaptive Card (Power Automate)
 
 #### 10. **data_collection_py** (Python)
 **Purpose:** Data collection scripts (lower priority)
 **Usage:** As needed for data ingestion tasks
+**Note:** exsight_data_pipeline의 git submodule로도 포함됨. 독립 repo 여부 확인 필요
 
 ---
 
 ### AI Repositories (Low Priority)
-- **prj22_ssts**: AI prediction code for women's brand
-- **prj23_ssts_man**: AI prediction code for men's brand
+- **prj22_ssts**: AI prediction code for 탑텐 brand (ts_engine submodule 사용, postprocess.py 57KB, pricing.py 62KB)
+- **prj23_ssts_man**: AI prediction code for men's brand (postprocess.py 94KB, pricing.py 63KB)
+- **prj22_ssts_interface / prj23_ssts_man_interface**: AI 모델과 대시보드 간 인터페이스 (배포/분배 로직)
 - **Deployment:** Cronjob on AI server (independent, runs at 06:25 KST daily)
 - **Manager:** Shawn (Shawn Sihyeon Seong)
 - **Data Dependency:** Reads own data sources (NOT Citus), outputs to NFS
@@ -495,7 +519,7 @@ Web Dashboard ← Citus/Citus models
 | **02:30** | `batch_sold_out` | Fetch stock/distribution from HDFS | Historical stock data | HDFS available | Missing sold-out inventory data |
 | **06:00** | Airflow: `sync_dynamic_data` | Sync customer raw data MariaDB → Citus | Populate Citus staging tables | MariaDB + network | dbt models get stale data; AI not affected |
 | **06:12** | `batch_ssts_man` | Sync men's brand data MariaDB → MongoDB | Populate MongoDB aggregations | MariaDB + MongoDB | **CRITICAL:** No men's brand data on dashboard |
-| **06:16** | `batch_ssts` | Sync women's brand data MariaDB → MongoDB | Populate MongoDB aggregations | MariaDB + MongoDB | **CRITICAL:** No women's brand data on dashboard |
+| **06:16** | `batch_ssts` | Sync 탑텐 brand data MariaDB → MongoDB | Populate MongoDB aggregations | MariaDB + MongoDB | **CRITICAL:** No 탑텐 brand data on dashboard |
 | **06:25** | AI operation (cronjob) | Run ML predictions | Generate forecast predictions | Reads own data sources (not Citus) | Must re-run manually before dbt_with_ai |
 | **06:30** | Airflow: `dbt_without_ai` | Run dbt models (no AI dependency) | Transform staging → marts | `sync_dynamic_data` complete | Missing analytical models |
 | **06:40** | `preAggForPricing` | Pre-aggregate data for pricing service | Pricing calculation prep | `batch_ssts` + `batch_ssts_man` + dbt | Pricing service delays |
@@ -1203,9 +1227,12 @@ The following items are marked **[TODO: 확인 필요]** and need verification:
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 1.0 | 2026-03-11 | Claude Code | Initial creation from MOFL context |
+| 1.1 | 2026-03-12 | Claude Code | 운영 branch 기준 재분석: data_warehouse project name ssts 확정, seeds/ 존재 확인, exsight_data_pipeline master 상세 분석 |
+| 1.2 | 2026-03-12 | Claude Code | NEW Airflow (mf-seongbin-hong/issue859-new-airflow) 직접 분석: Airflow 3.1.5, 10 DAGs, Meltano, Celery, Citus HA, 7 Airflow connections, Teams/OpsGenie 알림 |
+| 1.3 | 2026-03-12 | Claude Code | 엔지니어 답변 반영: OLD/NEW Airflow 역할 분리 확정 (OLD=MongoDB적재, NEW=Citus적재), DualQueryClient=MongoDB이원화(SQL전환 아님), unused/test DAG 폐기 확인, Oracle/모니터링DAG 미사용 확인, Socket.io=Redis pub-sub 실시간 작업 현황, AI worker 직접실행+HTTP통신 |
 
 ---
 
-**Last Updated:** 2026-03-11
+**Last Updated:** 2026-03-12
 **Maintained by:** devmofl Engineering Team
 **For questions:** Contact engineering lead or @channel on Slack
